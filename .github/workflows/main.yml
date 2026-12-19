@@ -1,0 +1,75 @@
+name: CeMESS_LabMate_AI APK
+'on':
+  workflow_dispatch: {}
+  push:
+    branches: [main, master]
+    paths: ['CeMESS_LabMate_AI_v*_GitHub.zip', 'CeMESS_LabMate_AI_v*_Download.zip', '.github/workflows/ai-tools.yml']
+permissions: {contents: read}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: '17'}
+      - uses: android-actions/setup-android@v3
+        with: {packages: 'platform-tools platforms;android-35 build-tools;35.0.0'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.9'}
+      - name: Find and extract latest ZIP
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          versions=()
+          for archive in CeMESS_LabMate_AI_v*_GitHub.zip CeMESS_LabMate_AI_v*_Download.zip; do
+            if [[ "$archive" =~ ^CeMESS_LabMate_AI_v([0-9]+(\.[0-9]+)*)_(GitHub|Download)\.zip$ ]]; then
+              versions+=("${BASH_REMATCH[1]}")
+            fi
+          done
+          if (( ${#versions[@]} == 0 )); then
+            echo "::error::No CeMESS_LabMate_AI_v<version>_GitHub.zip found in the repository root."
+            exit 1
+          fi
+          version="$(printf '%s\n' "${versions[@]}" | sort -V | tail -n 1)"
+          archive="CeMESS_LabMate_AI_v${version}_GitHub.zip"
+          if [[ -f "$archive" ]]; then
+            source="$archive"
+          else
+            bundle="CeMESS_LabMate_AI_v${version}_Download.zip"
+            echo "Extracting $archive from $bundle"
+            source="$RUNNER_TEMP/$archive"
+            unzip -p "$bundle" "$archive" > "$source"
+          fi
+          echo "Building $archive"
+          unzip -q "$source" -d "$RUNNER_TEMP/labmate"
+          grep -F "versionName '$version'" "$RUNNER_TEMP/labmate/app/build.gradle"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Test app
+        env:
+          TZ: Europe/Vienna
+        run: bash "$RUNNER_TEMP/labmate/scripts/test-project.sh"
+      - name: Build APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CERT: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+        run: bash "$RUNNER_TEMP/labmate/scripts/build-apk.sh"
+      - name: Verify APK version
+        env:
+          EXPECTED_VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apks=("$RUNNER_TEMP/output/"*.apk)
+          [[ ${#apks[@]} -eq 1 ]] || { echo "::error::Expected exactly one APK."; exit 1; }
+          info="$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "${apks[0]}")"
+          package="${info%%$'\n'*}"
+          echo "$package"
+          [[ "$package" == *"name='org.labmate.inventory.aitools'"* && "$package" == *"versionName='$EXPECTED_VERSION'"* ]] || { echo "::error::APK package or version does not match the selected source."; exit 1; }
+          echo "Verified CeMESS LabMate AI Tools $EXPECTED_VERSION" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with: {name: 'CeMESS-LabMate-AI-v${{ steps.source.outputs.version }}-APK', path: '${{ runner.temp }}/output/', if-no-files-found: error}
